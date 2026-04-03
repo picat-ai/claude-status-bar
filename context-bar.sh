@@ -23,7 +23,8 @@ esac
 
 input=$(cat)
 
-# Extract model, directory, and cwd
+# Extract session name, model, directory, and cwd
+session_name=$(echo "$input" | jq -r '.session_name // empty')
 model=$(echo "$input" | jq -r '.model.display_name // .model.id // "?"')
 cwd=$(echo "$input" | jq -r '.cwd // empty')
 dir=$(basename "$cwd" 2>/dev/null || echo "?")
@@ -119,8 +120,13 @@ transcript_path=$(echo "$input" | jq -r '.transcript_path // empty')
 # Get context window size from JSON (accurate), but calculate tokens from transcript
 # (more accurate than total_input_tokens which excludes system prompt/tools/memory)
 # See: github.com/anthropics/claude-code/issues/13652
-max_context=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
+max_context=$(echo "$input" | jq -r '.context_window.context_window_size // 1000000')
 max_k=$((max_context / 1000))
+if [[ $max_k -ge 1000 ]]; then
+    display_size="$((max_k / 1000))M"
+else
+    display_size="${max_k}K"
+fi
 
 # Calculate context bar from transcript
 if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
@@ -150,10 +156,15 @@ if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
 
     [[ $pct -gt 100 ]] && pct=100
 
-    # Calculate usable free space (subtract ~17% autocompact buffer)
-    autocompact_buffer=17
-    free_pct=$((100 - pct - autocompact_buffer))
-    [[ $free_pct -lt 0 ]] && free_pct=0
+    # Autocompact buffer is ~33k tokens (fixed size, not proportional to context window)
+    autocompact_buffer_tokens=33000
+    if [[ "$context_length" -gt 0 ]]; then
+        free_tokens=$((max_context - context_length - autocompact_buffer_tokens))
+    else
+        free_tokens=$((max_context - baseline - autocompact_buffer_tokens))
+    fi
+    [[ $free_tokens -lt 0 ]] && free_tokens=0
+    free_pct=$((free_tokens * 100 / max_context))
 
     bar=""
     for ((i=0; i<bar_width; i++)); do
@@ -168,7 +179,7 @@ if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
         fi
     done
 
-    ctx="${bar} ${C_GRAY}${pct_prefix}${free_pct}% free of ${max_k}k"
+    ctx="${C_GRAY}${pct_prefix}${free_pct}% free of ${display_size} ${bar}"
 else
     # Transcript not available yet - show baseline estimate
     baseline=20000
@@ -176,9 +187,10 @@ else
     pct=$((baseline * 100 / max_context))
     [[ $pct -gt 100 ]] && pct=100
 
-    autocompact_buffer=17
-    free_pct=$((100 - pct - autocompact_buffer))
-    [[ $free_pct -lt 0 ]] && free_pct=0
+    autocompact_buffer_tokens=33000
+    free_tokens=$((max_context - baseline - autocompact_buffer_tokens))
+    [[ $free_tokens -lt 0 ]] && free_tokens=0
+    free_pct=$((free_tokens * 100 / max_context))
 
     bar=""
     for ((i=0; i<bar_width; i++)); do
@@ -193,22 +205,81 @@ else
         fi
     done
 
-    ctx="${bar} ${C_GRAY}~${free_pct}% free of ${max_k}k"
+    ctx="${C_GRAY}~${free_pct}% free of ${display_size} ${bar}"
 fi
 
-# Build output: Model | Dir | Branch (uncommitted) | Context
-output="${C_ACCENT}${model}${C_GRAY} | 📁${dir}"
-[[ -n "$branch" ]] && output+=" | 🔀${branch} ${git_status}"
-output+=" | ${ctx}${C_RESET}"
+# Rate limits (5-hour and 7-day)
+C_WARN='\033[38;5;173m'   # orange for 50-80%
+C_CRIT='\033[38;5;167m'   # red for 80%+
+r5_pct=$(echo "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty | if . != "" then round else . end')
+r5_reset=$(echo "$input" | jq -r '.rate_limits.five_hour.resets_at // empty')
+r7_pct=$(echo "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty | if . != "" then round else . end')
+
+rate_info=""
+if [[ -n "$r5_pct" ]]; then
+    # Color by usage level
+    if [[ "$r5_pct" -ge 80 ]]; then
+        r5_color="$C_CRIT"
+    elif [[ "$r5_pct" -ge 50 ]]; then
+        r5_color="$C_WARN"
+    else
+        r5_color="$C_GRAY"
+    fi
+
+    # Calculate countdown to reset
+    r5_countdown=""
+    if [[ -n "$r5_reset" ]]; then
+        now=$(date +%s)
+        remaining=$((r5_reset - now))
+        if [[ $remaining -gt 0 ]]; then
+            hours=$((remaining / 3600))
+            mins=$(( (remaining % 3600) / 60 ))
+            if [[ $hours -gt 0 ]]; then
+                r5_countdown=" resets ${hours}h${mins}m"
+            else
+                r5_countdown=" resets ${mins}m"
+            fi
+        fi
+    fi
+
+    rate_info="${r5_color}5h: ${r5_pct}%${r5_countdown}${C_RESET}"
+fi
+
+if [[ -n "$r7_pct" ]]; then
+    if [[ "$r7_pct" -ge 80 ]]; then
+        r7_color="$C_CRIT"
+    elif [[ "$r7_pct" -ge 50 ]]; then
+        r7_color="$C_WARN"
+    else
+        r7_color="$C_GRAY"
+    fi
+
+    if [[ -n "$rate_info" ]]; then
+        rate_info+="${C_GRAY} | ${r7_color}7d: ${r7_pct}%${C_RESET}"
+    else
+        rate_info="${r7_color}7d: ${r7_pct}%${C_RESET}"
+    fi
+fi
+
+# Build output: Context | [Rate Limits |] Model | Dir
+if [[ -n "$rate_info" ]]; then
+    output="${ctx}${C_GRAY} | ${rate_info}${C_GRAY} | ${C_ACCENT}${model}${C_GRAY} | 📁${dir}"
+else
+    output="${ctx}${C_GRAY} | ${C_ACCENT}${model}${C_GRAY} | 📁${dir}"
+fi
+output+="${C_RESET}"
 
 printf '%b\n' "$output"
+
+# Git info on its own line (branch shown natively by Claude Code, but details are ours)
+if [[ -n "$branch" ]]; then
+    printf '%b\n' "${C_GRAY}🔀${branch} ${git_status}${C_RESET}"
+fi
 
 # Get user's last message (text only, not tool results, skip unhelpful messages)
 if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
     # Calculate visible length (without ANSI codes) - 10 chars for bar + content
-    plain_output="${model} | 📁${dir}"
-    [[ -n "$branch" ]] && plain_output+=" | 🔀${branch} ${git_status}"
-    plain_output+=" | xxxxxxxxxx ${pct}% of ${max_k}k tokens"
+    plain_output="${pct}% free of ${display_size} xxxxxxxxxx | ${model} | 📁${dir}"
     max_len=${#plain_output}
     last_user_msg=$(jq -rs '
         # Messages to skip (not useful as context)
